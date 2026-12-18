@@ -78,6 +78,8 @@ footer{font-size:11px;color:var(--mu);padding-top:1rem;border-top:1px solid var(
 footer a{color:var(--bl);text-decoration:none}
 footer a:hover{text-decoration:underline}
 .fee-neg{color:var(--re)}.fee-pos{color:var(--gr)}.fee-neu{color:var(--mu)}
+.fund-rate{font-weight:600;font-size:13px;letter-spacing:-.01em;white-space:nowrap}
+.fund-rate .fund-unit{font-size:12px;font-weight:500;opacity:.85;margin-left:2px}
 .link-btn{font-size:11px;padding:3px 8px;border-radius:4px;background:var(--bl-bg);color:var(--bl);border:none;cursor:pointer;text-decoration:none;display:inline-block}
 .link-btn:hover{opacity:.8}
 </style>
@@ -141,7 +143,7 @@ footer a:hover{text-decoration:underline}
     <thead><tr>
       <th>Market</th><th>Dir</th><th>Size</th><th>Collateral</th>
       <th>Entry</th><th>Mark</th><th>Liq.</th>
-      <th>Borrow fee</th><th>Funding fee</th>
+      <th>Borrow fee</th><th>Funding fee</th><th>Funding rate</th>
       <th>Unreal. PnL</th><th></th>
     </tr></thead>
     <tbody id="posBody"></tbody>
@@ -285,11 +287,21 @@ const VAULT_ABI = [{
 }];
 
 // ── DataStore key helpers ─────────────────────────────────────────────────────
+// Funding fee amount-per-size uses FLOAT_PRECISION * FLOAT_PRECISION_SQRT (1e30 * 1e15).
+// See MarketUtils.getFundingAmount in gmx-synthetics.
+const FLOAT_PREC = ethers.BigNumber.from('1000000000000000000000000000000'); // 1e30
+const FLOAT_SQRT = ethers.BigNumber.from('1000000000000000'); // 1e15
 let _K = null;
 function K() {
   if (_K) return _K;
   const h = s => ethers.utils.keccak256(ethers.utils.defaultAbiCoder.encode(['string'],[s]));
-  _K = { BORROW: h('CUMULATIVE_BORROWING_FACTOR'), FUNDING: h('FUNDING_FEE_AMOUNT_PER_SIZE') };
+  _K = {
+    BORROW: h('CUMULATIVE_BORROWING_FACTOR'),
+    FUNDING: h('FUNDING_FEE_AMOUNT_PER_SIZE'),
+    CLAIMABLE_FUNDING: h('CLAIMABLE_FUNDING_AMOUNT_PER_SIZE'),
+    SAVED_FUNDING: h('SAVED_FUNDING_FACTOR_PER_SECOND'),
+    OPEN_INTEREST: h('OPEN_INTEREST'),
+  };
   return _K;
 }
 function borrowKey(market,isLong){
@@ -297,6 +309,15 @@ function borrowKey(market,isLong){
 }
 function fundingKey(market,collToken,isLong){
   return ethers.utils.keccak256(ethers.utils.defaultAbiCoder.encode(['bytes32','address','address','bool'],[K().FUNDING,market,collToken,isLong]));
+}
+function claimableFundingKey(market,collToken,isLong){
+  return ethers.utils.keccak256(ethers.utils.defaultAbiCoder.encode(['bytes32','address','address','bool'],[K().CLAIMABLE_FUNDING,market,collToken,isLong]));
+}
+function savedFundingKey(market){
+  return ethers.utils.keccak256(ethers.utils.defaultAbiCoder.encode(['bytes32','address'],[K().SAVED_FUNDING,market]));
+}
+function openInterestKey(market,collToken,isLong){
+  return ethers.utils.keccak256(ethers.utils.defaultAbiCoder.encode(['bytes32','address','address','bool'],[K().OPEN_INTEREST,market,collToken,isLong]));
 }
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -402,35 +423,67 @@ async function fetchV2Positions(account, provider){
   const raw = await reader.getAccountPositions(ds.toLowerCase(), account.toLowerCase(), 0, 50, {gasLimit:15000000});
   dbg('Raw positions: '+raw.length);
 
-  // Fetch cumulative borrowing + funding factors via Multicall
+  // Fetch cumulative borrowing + funding factors + rate inputs via Multicall
   let feeMap = {};
   if(raw.length > 0){
     try{
       const dsIface = new ethers.utils.Interface(DATASTORE_ABI);
       const calls=[], meta=[];
+      const seenMarkets = new Set();
       for(const p of raw){
         const mkt=p.addresses.market;
         const col=p.addresses.collateralToken;
         const lng=p.flags.isLong;
+        const info = MARKET_INFO[mkt.toLowerCase()] || {};
+        const longTok = (info.long || col).toLowerCase();
+        const shortTok = (info.short || col).toLowerCase();
         calls.push({target:ds.toLowerCase(),allowFailure:true,callData:dsIface.encodeFunctionData('getUint',[borrowKey(mkt,lng)])});
-        meta.push({t:'borrow',mkt,lng});
-        calls.push({target:ds.toLowerCase(),allowFailure:true,callData:dsIface.encodeFunctionData('getInt',[fundingKey(mkt,col,lng)])});
+        meta.push({t:'borrow',mkt,col,lng});
+        // Funding fee amount-per-size is stored as uint (not int) in current GMX DataStore
+        calls.push({target:ds.toLowerCase(),allowFailure:true,callData:dsIface.encodeFunctionData('getUint',[fundingKey(mkt,col,lng)])});
         meta.push({t:'funding',mkt,col,lng});
+        calls.push({target:ds.toLowerCase(),allowFailure:true,callData:dsIface.encodeFunctionData('getUint',[claimableFundingKey(mkt,longTok,lng)])});
+        meta.push({t:'claimLong',mkt,col,lng});
+        calls.push({target:ds.toLowerCase(),allowFailure:true,callData:dsIface.encodeFunctionData('getUint',[claimableFundingKey(mkt,shortTok,lng)])});
+        meta.push({t:'claimShort',mkt,col,lng});
+        const mktL = mkt.toLowerCase();
+        if(!seenMarkets.has(mktL)){
+          seenMarkets.add(mktL);
+          calls.push({target:ds.toLowerCase(),allowFailure:true,callData:dsIface.encodeFunctionData('getInt',[savedFundingKey(mkt)])});
+          meta.push({t:'savedFunding',mkt});
+          // Sum open interest across long/short collateral tokens for each side
+          for(const side of [true,false]){
+            for(const tok of [longTok, shortTok]){
+              calls.push({target:ds.toLowerCase(),allowFailure:true,callData:dsIface.encodeFunctionData('getUint',[openInterestKey(mkt,tok,side)])});
+              meta.push({t:'oi',mkt,side,tok});
+            }
+          }
+        }
       }
       const multicall=new ethers.Contract(mc.toLowerCase(),MULTICALL_ABI,provider);
       const results=await multicall.callStatic.aggregate3(calls,{gasLimit:20000000});
       for(let i=0;i<results.length;i++){
         if(!results[i].success) continue;
         const m=meta[i];
-        const abiType = m.t==='funding' ? ['int256'] : ['uint256'];
+        const abiType = m.t==='savedFunding' ? ['int256'] : ['uint256'];
         const rawVal = ethers.utils.defaultAbiCoder.decode(abiType, results[i].returnData)[0];
         const val = ethers.BigNumber.from(rawVal.toString());
-        const key=m.mkt+'_'+m.lng;
+        if(m.t==='savedFunding' || m.t==='oi'){
+          const mk = m.mkt.toLowerCase();
+          if(!feeMap[mk]) feeMap[mk]={ oiLong:ethers.BigNumber.from(0), oiShort:ethers.BigNumber.from(0) };
+          if(m.t==='savedFunding') feeMap[mk].savedFunding = val;
+          else if(m.side) feeMap[mk].oiLong = feeMap[mk].oiLong.add(val);
+          else feeMap[mk].oiShort = feeMap[mk].oiShort.add(val);
+          continue;
+        }
+        const key=m.mkt+'_'+m.col+'_'+m.lng;
         if(!feeMap[key]) feeMap[key]={};
         if(m.t==='borrow') feeMap[key].curBorrow=val;
-        else feeMap[key].curFunding=val;
+        else if(m.t==='funding') feeMap[key].curFunding=val;
+        else if(m.t==='claimLong') feeMap[key].curClaimLong=val;
+        else if(m.t==='claimShort') feeMap[key].curClaimShort=val;
       }
-      dbg('Fee reads: '+Object.keys(feeMap).length+' markets');
+      dbg('Fee reads: '+Object.keys(feeMap).filter(k=>k.includes('0x')).length+' position keys');
     }catch(e){ dbg('Fee multicall failed: '+e.message.slice(0,80)); }
   }
   return {raw, feeMap};
@@ -725,15 +778,59 @@ async function fetchV1Positions(account, provider){
   return {raw:found, feeMap:{}};
 }
 
+// Convert token amount to USD using mark/fallback prices (USDC≈1)
+function tokenAmountToUsd(amount, tokenAddr, prices){
+  const addr = (tokenAddr||'').toLowerCase();
+  const dec = COLL_DEC[addr] ?? 6;
+  const qty = parseFloat(ethers.utils.formatUnits(amount, dec));
+  if(!qty) return 0;
+  // Stablecoins
+  if(addr==='0xaf88d065e77c8cc2239327c5edb3a432268e5831' ||
+     addr==='0xff970a61a04b1ca14834a43f5de4533ebddb5cc8' ||
+     addr==='0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9' ||
+     addr==='0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e') return qty;
+  // Map known collateral tokens to price symbols
+  const symByTok = {
+    '0x82af49447d8a07e3bd95bd0d56f35241523fbab1':'ETH',
+    '0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f':'BTC',
+    '0x49d5c2bdffac6ce2bfdb6640f4f80f226bc10bab':'ETH',
+  };
+  const sym = symByTok[addr];
+  const px = sym ? (prices[sym]||FALLBACK[sym]||0) : 0;
+  return qty * px;
+}
+
+// GMX-style hourly funding rate (%): negative = position pays, positive = receives
+// savedFundingFactorPerSecond > 0 → longs pay shorts; < 0 → shorts pay longs
+function fundingRatePerHourPct(savedFunding, oiLong, oiShort, isLong){
+  if(savedFunding==null || !oiLong || !oiShort) return null;
+  if(oiLong.isZero() || oiShort.isZero() || savedFunding.isZero()) return 0;
+  const longsPayShorts = savedFunding.gt(0);
+  const pays = isLong ? longsPayShorts : !longsPayShorts;
+  const abs = savedFunding.abs();
+  let factorPerSec;
+  if(pays){
+    factorPerSec = abs.mul(-1);
+  } else {
+    const payingOI = longsPayShorts ? oiLong : oiShort;
+    const receivingOI = longsPayShorts ? oiShort : oiLong;
+    factorPerSec = abs.mul(payingOI).div(receivingOI);
+  }
+  // % per hour = factorPerSec / 1e30 * 3600 * 100
+  return parseFloat(ethers.utils.formatUnits(factorPerSec.mul(3600), 30)) * 100;
+}
+
 // ── Parse positions ───────────────────────────────────────────────────────────
 function parseV2(raw, feeMap, prices){
   return raw.map(p=>{
     const mAddr=p.addresses.market.toLowerCase();
+    const colAddr=p.addresses.collateralToken.toLowerCase();
     const sym=MARKET_SYM[mAddr]||mAddr.slice(2,8).toUpperCase();
+    const info=MARKET_INFO[mAddr]||{};
     // *** Fix: sizeInTokens uses GMX 30-decimal precision, not native token decimals ***
     const sizeUsd =parseFloat(ethers.utils.formatUnits(p.numbers.sizeInUsd,30));
     const sizeTok =parseFloat(ethers.utils.formatUnits(p.numbers.sizeInTokens,IDX_DEC[sym]??18)); // native token decimals
-    const collDec =COLL_DEC[p.addresses.collateralToken.toLowerCase()]??6;
+    const collDec =COLL_DEC[colAddr]??6;
     const coll    =parseFloat(ethers.utils.formatUnits(p.numbers.collateralAmount,collDec));
     const entry   =sizeTok>0?sizeUsd/sizeTok:0;
     const mark    =prices[sym]||FALLBACK[sym]||entry;
@@ -741,42 +838,69 @@ function parseV2(raw, feeMap, prices){
     const liqBuf  =sizeUsd>0?(coll/sizeUsd)*0.85:0;
     const liq     =p.flags.isLong?entry*(1-liqBuf):entry*(1+liqBuf);
 
-    // Fees from DataStore delta
-    const fk=p.addresses.market+'_'+p.flags.isLong;
+    // Fees from DataStore delta (key includes collateral — funding is per collateral token)
+    const fk=p.addresses.market+'_'+p.addresses.collateralToken+'_'+p.flags.isLong;
     const fd=feeMap[fk]||{};
+    const mktFees=feeMap[mAddr]||{};
     let borrowFeeUsd=0, fundingFeeUsd=0;
+    let fundingRatePct=null;
     try{
       if(fd.curBorrow&&p.numbers.borrowingFactor){
         const delta=fd.curBorrow.sub(p.numbers.borrowingFactor);
         if(delta.gt(0)){
           borrowFeeUsd=parseFloat(ethers.utils.formatUnits(
-            p.numbers.sizeInUsd.mul(delta).div(ethers.BigNumber.from('1000000000000000000000000000000')),30));
+            p.numbers.sizeInUsd.mul(delta).div(FLOAT_PREC),30));
         }
       }
-      if(fd.curFunding!=null && p.numbers.fundingFeeAmountPerSize){
+      // Accrued funding paid (collateral token) — getUint + FLOAT*SQRT precision
+      if(fd.curFunding!=null && p.numbers.fundingFeeAmountPerSize!=null){
         try{
-          // fundingFeeAmountPerSize is cumulative: native_units × 1e30 / USD
-          // pendingFee = sizeInUsd × delta / 1e30 / 1e30  (two 1e30 divisions)
           const posFunding = ethers.BigNumber.from(p.numbers.fundingFeeAmountPerSize.toString());
-          const delta = fd.curFunding.sub(posFunding);
-          const PREC = ethers.BigNumber.from('1000000000000000000000000000000');
-          // Divide by 1e30 twice to get native collateral units
-          const feeRaw = p.numbers.sizeInUsd.mul(delta.abs()).div(PREC).div(PREC);
-          const feeInColl = parseFloat(ethers.utils.formatUnits(feeRaw, collDec));
-          // Sanity check: fee shouldn't exceed 10× position size in USD
-          const sizeUsd = parseFloat(ethers.utils.formatUnits(p.numbers.sizeInUsd, 30));
-          if(Math.abs(feeInColl) > sizeUsd * 10){
-            dbg(`  funding sanity fail: feeInColl=${feeInColl.toExponential(2)} sizeUsd=${sizeUsd}`);
-          } else {
-            fundingFeeUsd = delta.isNegative() ? -feeInColl : feeInColl;
+          const latest = ethers.BigNumber.from(fd.curFunding.toString());
+          if(latest.gt(posFunding)){
+            const delta = latest.sub(posFunding);
+            // getFundingAmount: sizeInUsd * delta / (FLOAT_PRECISION * FLOAT_PRECISION_SQRT)
+            const feeRaw = p.numbers.sizeInUsd.mul(delta).div(FLOAT_PREC).div(FLOAT_SQRT);
+            const feeInColl = parseFloat(ethers.utils.formatUnits(feeRaw, collDec));
+            if(Math.abs(feeInColl) > sizeUsd * 10){
+              dbg(`  funding sanity fail: feeInColl=${feeInColl.toExponential(2)} sizeUsd=${sizeUsd}`);
+            } else {
+              // Paid funding is a cost (negative for the trader)
+              fundingFeeUsd -= tokenAmountToUsd(feeRaw, colAddr, prices);
+            }
+            dbg(`  funding paid delta=${delta.toString().slice(0,22)} feeInColl=${feeInColl.toFixed(6)}`);
           }
-          dbg(`  funding delta=${delta.toString().slice(0,22)} feeRaw=${feeRaw.toString()} feeInColl=${feeInColl.toFixed(6)}`);
         }catch(e){ dbg('funding calc err: '+e.message.slice(0,60)); }
       }
+      // Claimable funding received (long + short market tokens)
+      try{
+        const longTok = (info.long || colAddr).toLowerCase();
+        const shortTok = (info.short || colAddr).toLowerCase();
+        if(fd.curClaimLong!=null && p.numbers.longTokenClaimableFundingAmountPerSize!=null){
+          const pos = ethers.BigNumber.from(p.numbers.longTokenClaimableFundingAmountPerSize.toString());
+          const latest = ethers.BigNumber.from(fd.curClaimLong.toString());
+          if(latest.gt(pos)){
+            const amt = p.numbers.sizeInUsd.mul(latest.sub(pos)).div(FLOAT_PREC).div(FLOAT_SQRT);
+            fundingFeeUsd += tokenAmountToUsd(amt, longTok, prices);
+          }
+        }
+        if(fd.curClaimShort!=null && p.numbers.shortTokenClaimableFundingAmountPerSize!=null){
+          const pos = ethers.BigNumber.from(p.numbers.shortTokenClaimableFundingAmountPerSize.toString());
+          const latest = ethers.BigNumber.from(fd.curClaimShort.toString());
+          if(latest.gt(pos)){
+            const amt = p.numbers.sizeInUsd.mul(latest.sub(pos)).div(FLOAT_PREC).div(FLOAT_SQRT);
+            fundingFeeUsd += tokenAmountToUsd(amt, shortTok, prices);
+          }
+        }
+      }catch(e){ dbg('claimable funding err: '+e.message.slice(0,60)); }
+
+      fundingRatePct = fundingRatePerHourPct(
+        mktFees.savedFunding, mktFees.oiLong, mktFees.oiShort, p.flags.isLong
+      );
     }catch(e){ dbg('Fee calc error: '+e.message.slice(0,60)); }
 
-    dbg(`  ${sym} sizeUsd=${sizeUsd.toFixed(2)} sizeTok=${sizeTok.toFixed(6)} entry=${entry.toFixed(4)} mark=${mark} pnl=${pnl.toFixed(2)} borrowFee=${borrowFeeUsd.toFixed(4)}`);
-    return {market:`${sym}/USD`,ver:'v2',isLong:p.flags.isLong,size:sizeUsd,collateral:coll,entry,mark,liq,pnl,borrowFeeUsd,fundingFeeUsd,mAddr};
+    dbg(`  ${sym} sizeUsd=${sizeUsd.toFixed(2)} sizeTok=${sizeTok.toFixed(6)} entry=${entry.toFixed(4)} mark=${mark} pnl=${pnl.toFixed(2)} borrowFee=${borrowFeeUsd.toFixed(4)} fundingFee=${fundingFeeUsd.toFixed(4)} fundRate=${fundingRatePct==null?'n/a':fundingRatePct.toFixed(6)+'%/h'}`);
+    return {market:`${sym}/USD`,ver:'v2',isLong:p.flags.isLong,size:sizeUsd,collateral:coll,entry,mark,liq,pnl,borrowFeeUsd,fundingFeeUsd,fundingRatePct,mAddr};
   }).filter(p=>p.size>0.01);
 }
 
@@ -794,7 +918,7 @@ function parseV1(raw, prices){
     const mark=prices[sym]||FALLBACK[sym]||entry;
     const pnl=entry>0?(p._isLong?(mark-entry)/entry*size:(entry-mark)/entry*size):0;
     const liq=size>0?(p._isLong?entry*(1-coll/size*0.9):entry*(1+coll/size*0.9)):0;
-    return {market:`${sym}/USD`,ver:'v1',isLong:p._isLong,size,collateral:coll,entry,mark,liq,pnl,borrowFeeUsd:0,fundingFeeUsd:0};
+    return {market:`${sym}/USD`,ver:'v1',isLong:p._isLong,size,collateral:coll,entry,mark,liq,pnl,borrowFeeUsd:0,fundingFeeUsd:0,fundingRatePct:null};
   }).filter(p=>p.size>0.01);
 }
 
@@ -873,16 +997,38 @@ function renderChart(ps){
   });
 }
 
+function formatFundingRate(pct){
+  if(pct==null || Number.isNaN(pct)) return {html:'—', cls:'fee-neu'};
+  if(Math.abs(pct) < 1e-8) return {html:`<span class="fund-rate">0.0000%<span class="fund-unit">/h</span></span>`, cls:'fee-neu'};
+  const sign = pct>0?'+':pct<0?'-':'';
+  // Enough decimals to read typical GMX rates (~0.001%/h) without shrinking type
+  const body = Math.abs(pct).toFixed(4);
+  const cls = pct>0?'fee-pos':pct<0?'fee-neg':'fee-neu';
+  return {html:`<span class="fund-rate">${sign}${body}%<span class="fund-unit">/h</span></span>`, cls};
+}
+
+function formatFundingFee(usd){
+  if(usd==null || Number.isNaN(usd) || Math.abs(usd) < 1e-8){
+    return {text:'—', cls:'fee-neu'};
+  }
+  // Show even sub-cent amounts when non-zero (was hiding everything ≤ $0.001)
+  const decimals = Math.abs(usd) < 0.01 ? 4 : Math.abs(usd) < 1 ? 4 : 2;
+  const sign = usd>0?'+':'-';
+  const cls = usd>0?'fee-pos':usd<0?'fee-neg':'fee-neu';
+  return {text:sign+fu(Math.abs(usd), decimals), cls};
+}
+
 function renderPositions(ps, label){
   document.getElementById('posLabel').textContent=label||'Open positions';
   const body=document.getElementById('posBody');
-  if(!ps.length){body.innerHTML='<tr><td colspan="11"><div class="empty">No open positions found</div></td></tr>';return;}
+  if(!ps.length){body.innerHTML='<tr><td colspan="12"><div class="empty">No open positions found</div></td></tr>';return;}
   body.innerHTML=ps.map(p=>{
     const lev=p.collateral>0?(p.size/p.collateral).toFixed(1)+'x':'—';
     const pc=p.pnl>=0?'p-pos':'p-neg', sign=p.pnl>=0?'+':'';
     const lw=p.isLong?(p.mark>0&&p.liq>0&&p.mark/p.liq<1.12?'liqw':''):(p.liq>0&&p.liq/p.mark<1.12?'liqw':'');
     const bfc=p.borrowFeeUsd>0.001?'fee-neg':'fee-neu';
-    const ffc=p.fundingFeeUsd>0.001?'fee-pos':p.fundingFeeUsd<-0.001?'fee-neg':'fee-neu';
+    const ff=formatFundingFee(p.fundingFeeUsd);
+    const fr=formatFundingRate(p.fundingRatePct);
     const mAddrLink=p.mAddr?`https://app.gmx.io/#/trade?market=${p.mAddr}`:`https://app.gmx.io/#/trade`;
     return `<tr>
       <td><div class="pname">${p.market}<span class="vtag">${p.ver}</span></div><div class="psub">${lev} lev</div></td>
@@ -891,7 +1037,8 @@ function renderPositions(ps, label){
       <td>${fp(p.entry)}${p.avgEntry && p.avgEntryCount > 1 ? `<div style="font-size:10px;color:var(--muted)">avg ${fp(p.avgEntry)} (${p.avgEntryCount}x)</div>` : ''}</td><td>${fp(p.mark)}</td>
       <td class="${lw}">${fp(p.liq)}</td>
       <td class="${bfc}">${p.borrowFeeUsd>0.001?'-'+fu(p.borrowFeeUsd,4):'—'}</td>
-      <td class="${ffc}">${Math.abs(p.fundingFeeUsd)>0.001?(p.fundingFeeUsd>0?'+':'-')+fu(Math.abs(p.fundingFeeUsd),4):'—'}</td>
+      <td class="${ff.cls}">${ff.text}</td>
+      <td class="${fr.cls}">${fr.html}</td>
       <td class="${pc}">${sign}${fu(p.pnl,2)}</td>
       <td><a class="link-btn" href="${mAddrLink}" target="_blank">Manage ↗</a></td>
     </tr>`;
