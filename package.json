@@ -4,7 +4,8 @@
   "description": "GMX v2 position tracker",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test_auth.js"
   },
   "engines": {
     "node": ">=18"
